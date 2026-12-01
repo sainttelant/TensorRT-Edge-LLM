@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
+#include <nlohmann/json.hpp>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <regex>
@@ -229,6 +231,49 @@ void drawActionPlot(
         FONT_HERSHEY_SIMPLEX, 0.5, 1);
 }
 } // namespace
+
+CameraCalibration loadCalibration(std::string const& path)
+{
+    std::ifstream input(path);
+    if (!input)
+    {
+        throw std::runtime_error("Cannot open camera calibration: " + path);
+    }
+    auto const json = nlohmann::json::parse(input);
+    auto checkArray = [](nlohmann::json const& value, size_t size, std::string const& name) {
+        if (!value.is_array() || value.size() != size)
+        {
+            throw std::invalid_argument(name + " has an invalid shape");
+        }
+    };
+    checkArray(json.at("image_size"), 2, "image_size");
+    checkArray(json.at("ego_to_camera_translation_m"), 3, "ego_to_camera_translation_m");
+    for (auto const* name : {"intrinsic", "ego_to_camera_rotation"})
+    {
+        auto const& value = json.at(name);
+        checkArray(value, 3, name);
+        for (auto const& row : value)
+        {
+            checkArray(row, 3, name);
+        }
+    }
+    auto const imageSize = json.at("image_size").get<std::array<int, 2>>();
+    auto const intrinsic = json.at("intrinsic").get<std::array<std::array<double, 3>, 3>>();
+    auto const rotation = json.at("ego_to_camera_rotation").get<std::array<std::array<double, 3>, 3>>();
+    auto const translation = json.at("ego_to_camera_translation_m").get<std::array<double, 3>>();
+    auto const model = json.at("distortion_model").get<std::string>();
+    if (model != "pinhole" && model != "fisheye")
+    {
+        throw std::invalid_argument("distortion_model must be 'pinhole' or 'fisheye'");
+    }
+    auto matrix = [](std::array<std::array<double, 3>, 3> const& values) {
+        return cv::Matx33d(values[0][0], values[0][1], values[0][2], values[1][0], values[1][1], values[1][2],
+            values[2][0], values[2][1], values[2][2]);
+    };
+    return {{imageSize[0], imageSize[1]}, matrix(intrinsic), matrix(rotation),
+        {translation[0], translation[1], translation[2]}, json.at("distortion").get<std::vector<double>>(),
+        model == "fisheye", json.at("ground_z_m").get<double>()};
+}
 
 std::vector<cv::Point2d> integrateTrajectory(
     std::vector<std::pair<float, float>> const& actions, TrajectoryPreview const& preview)

@@ -306,7 +306,7 @@ bool VanillaDecoder::sampleAndAppend(DecodingInferenceContext& context, bool chu
     int32_t const activeBatchSize = context.activeBatchSize;
 
     // GCOVR_EXCL_START
-    if (context.hasLogitBias)
+    if (context.hasLogitBias || mRuntime.logitBias.generationMaskActive)
     {
         applyLogitBias(mRuntime.logitBias, mRuntime.base.pipelineIO.outputLogits, context, context.stream);
     }

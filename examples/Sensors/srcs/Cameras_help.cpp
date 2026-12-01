@@ -28,6 +28,16 @@ namespace
 {
 std::array<std::string, 4> const kROLES{"front_wide", "front_tele", "cross_left", "cross_right"};
 
+nlohmann::json loadConfig(std::string const& path)
+{
+    std::ifstream input(path);
+    if (!input)
+    {
+        throw std::runtime_error("Cannot open camera config: " + path);
+    }
+    return nlohmann::json::parse(input);
+}
+
 std::vector<Frame> validateFrames(
     std::vector<Frame> frames, std::chrono::milliseconds maxAge, std::chrono::milliseconds maxSkew)
 {
@@ -102,6 +112,8 @@ class CameraRig::Impl
 {
 public:
     std::vector<std::unique_ptr<Camera>> cameras;
+    std::vector<std::string> roles;
+    bool threaded{false};
 
     ~Impl()
     {
@@ -113,31 +125,39 @@ public:
 };
 
 CameraRig::CameraRig(std::string const& configPath)
+    : CameraRig(loadConfig(configPath), {kROLES.begin(), kROLES.end()}, true)
+{
+}
+
+CameraRig::CameraRig(nlohmann::json const& config, std::vector<std::string> const& roles, bool threaded)
     : mImpl(std::make_unique<Impl>())
 {
-    std::ifstream input(configPath);
-    if (!input)
-    {
-        throw std::runtime_error("Cannot open camera config: " + configPath);
-    }
-    auto const config = nlohmann::json::parse(input);
     auto const& entries = config.at("stream_cameras");
-    if (!entries.is_array() || entries.size() != kROLES.size())
+    if (roles.empty() || !entries.is_array() || entries.size() != roles.size())
     {
-        throw std::runtime_error("stream_cameras must contain four cameras in model order");
+        throw std::runtime_error("stream_cameras must contain the requested cameras in model order");
     }
+    mImpl->roles = roles;
+    mImpl->threaded = threaded;
     for (size_t i = 0; i < entries.size(); ++i)
     {
         auto const& entry = entries.at(i);
-        if (entry.at("role").get<std::string>() != kROLES[i])
+        if (entry.at("role").get<std::string>() != roles[i])
         {
-            throw std::runtime_error("Incorrect camera order; expected " + kROLES[i]);
+            throw std::runtime_error("Incorrect camera order; expected " + roles[i]);
         }
-        mImpl->cameras.push_back(makeCamera(entry, kROLES[i]));
+        mImpl->cameras.push_back(makeCamera(entry, roles[i]));
     }
     for (auto const& camera : mImpl->cameras)
     {
-        camera->start();
+        if (threaded)
+        {
+            camera->start();
+        }
+        else if (!camera->isOffline())
+        {
+            throw std::runtime_error("Timestamp sampling requires file camera sources");
+        }
     }
 }
 
@@ -176,8 +196,43 @@ std::vector<Frame> CameraRig::snapshot(std::chrono::milliseconds maxAge, std::ch
     std::vector<Frame> frames;
     for (size_t i = 0; i < mImpl->cameras.size(); ++i)
     {
-        frames.push_back(mImpl->cameras[i]->latestFrame(kROLES[i]));
+        frames.push_back(mImpl->cameras[i]->latestFrame(mImpl->roles[i]));
     }
     return validateFrames(std::move(frames), maxAge, maxSkew);
+}
+
+std::vector<std::vector<Frame>> CameraRig::sampleAt(std::vector<std::vector<double>> const& times)
+{
+    if (mImpl->threaded)
+    {
+        throw std::logic_error("Timestamp sampling is unavailable while cameras are threaded");
+    }
+    if (times.size() != mImpl->cameras.size())
+    {
+        throw std::invalid_argument("Video sample schedule must match the camera count");
+    }
+    std::vector<std::vector<Frame>> result(times.size());
+    for (size_t i = 0; i < times.size(); ++i)
+    {
+        for (double time : times[i])
+        {
+            result[i].push_back(mImpl->cameras[i]->readAt(time));
+        }
+    }
+    return result;
+}
+
+double CameraRig::lastTimestamp() const
+{
+    if (mImpl->threaded)
+    {
+        throw std::logic_error("Video duration is unavailable while cameras are threaded");
+    }
+    double end = mImpl->cameras.front()->lastTimestamp();
+    for (auto const& camera : mImpl->cameras)
+    {
+        end = std::min(end, camera->lastTimestamp());
+    }
+    return end;
 }
 } // namespace cameras

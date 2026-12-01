@@ -313,6 +313,8 @@ struct LLMGenerationResponse
     std::vector<std::vector<std::vector<LogprobEntry>>> logprobs;
     //!< Future trajectory waypoints (e.g. accel, kappa) per batch item; populated when action engine is used
     std::vector<std::vector<FutureTrajectoryPoint>> outputTrajectories;
+    //! Raw Alpamayo2 action values indexed by request, candidate and timestep.
+    std::vector<std::vector<std::vector<FutureTrajectoryPoint>>> outputActionCandidates;
 
     std::vector<rt::audioUtils::AudioData> outputAudios; //!< Generated audio data (Qwen3-Omni only)
 

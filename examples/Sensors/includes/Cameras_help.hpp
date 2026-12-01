@@ -17,10 +17,11 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <nlohmann/json_fwd.hpp>
+#include <opencv2/core.hpp>
 #include <optional>
 #include <string>
 #include <vector>
-#include <opencv2/core.hpp>
 
 namespace cameras
 {
@@ -31,6 +32,7 @@ struct Frame
     cv::Mat image;
     std::chrono::steady_clock::time_point received;
     uint64_t sequence{};
+    std::optional<double> sourceSeconds;
 };
 
 //! Estimate host-received frames per second between two snapshots of the same source.
@@ -70,6 +72,7 @@ class CameraRig : public FrameSource
 {
 public:
     explicit CameraRig(std::string const& configPath);
+    CameraRig(nlohmann::json const& config, std::vector<std::string> const& roles, bool threaded);
     ~CameraRig() override;
     CameraRig(CameraRig const&) = delete;
     CameraRig& operator=(CameraRig const&) = delete;
@@ -83,6 +86,9 @@ public:
 
     //! Pause or resume offline video sources without interrupting live cameras.
     void setOfflinePlaybackPaused(bool paused);
+    //! Sample file cameras in configured order without starting playback threads.
+    std::vector<std::vector<Frame>> sampleAt(std::vector<std::vector<double>> const& times);
+    double lastTimestamp() const;
 
 private:
     class Impl;

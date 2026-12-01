@@ -24,8 +24,8 @@
 #include "runtime/llmRuntimeUtils.h"
 
 #include <NvInfer.h>
-#include <cuda_runtime_api.h>
 #include <cstdint>
+#include <cuda_runtime_api.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -40,10 +40,15 @@ class Alpamayo2ActionRunner
 public:
     Alpamayo2ActionRunner(std::string const& engineDir, cudaStream_t stream);
 
+    size_t getNoiseSize() const noexcept
+    {
+        return static_cast<size_t>(mCandidates) * mTokens * 2;
+    }
+
     //! Noise has shape [candidates, tokens, 2]; the result contains raw acceleration/curvature pairs.
     //! The caller must retain the prefix pages until this synchronous call returns.
-    std::vector<std::vector<FutureTrajectoryPoint>> sampleTrajectory(cudaStream_t stream,
-        KVCacheManager const& cache, ActionKvBatchView const& prefix, std::vector<float> const& noise);
+    std::vector<std::vector<FutureTrajectoryPoint>> sampleTrajectory(cudaStream_t stream, KVCacheManager const& cache,
+        ActionKvBatchView const& prefix, std::vector<float> const& noise);
 
 private:
     int32_t mLayers{};

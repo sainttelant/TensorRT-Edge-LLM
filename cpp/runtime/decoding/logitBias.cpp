@@ -237,9 +237,11 @@ std::unordered_map<int32_t, float> normalizeLogitBias(
     return outputVocabBias;
 }
 
-void prepareLogitBias(
-    LogitBias const& logitBias, LLMGenerationRequest const& request, DecodingInferenceContext& context)
+void prepareLogitBias(LogitBias& logitBias, LLMGenerationRequest const& request, DecodingInferenceContext& context)
 {
+    logitBias.generationMaskActive = logitBias.generationTokenMask.getMemoryCapacity() > 0
+        && std::any_of(request.requests.begin(), request.requests.end(),
+            [](auto const& slot) { return slot.pastTrajectory.has_value(); });
     context.logitBiasPerSlot.clear();
     context.logitBiasPerSlot.resize(static_cast<size_t>(context.activeBatchSize));
     context.hasLogitBias = false;
@@ -257,6 +259,15 @@ void prepareLogitBias(
 void applyLogitBias(LogitBias& logitBias, Tensor& logits, DecodingInferenceContext& context, cudaStream_t stream)
 {
     applyLogitBiasRepeatedRows(logitBias, logits, context, 1, stream);
+    if (logitBias.generationMaskActive)
+    {
+        check::check(context.activeBatchSize == 1, "Alpamayo2 CoC token mask requires a single request");
+        auto const shape = logits.getShape();
+        check::check(logits.reshape({1, shape[shape.getNumDims() - 1]}), "Cannot reshape CoC logits");
+        ::trt_edgellm::applyTokenBitmask(
+            logits, logitBias.generationTokenMask, logitBias.generationMaskRows, 1, stream);
+        check::check(logits.reshape(shape), "Cannot restore CoC logits shape");
+    }
 }
 
 void applyLogitBiasRepeatedRows(

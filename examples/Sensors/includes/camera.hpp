@@ -39,6 +39,9 @@ public:
     bool isOffline() const;
     void setPaused(bool paused);
     void waitUntilPaused();
+    //! Seek a file source before its capture thread is started.
+    Frame readAt(double seconds);
+    double lastTimestamp() const;
 
 protected:
     cv::VideoCapture mCapture;

@@ -19,6 +19,7 @@
 
 #include "action/actionKvBatch.h"
 #include "action/alpamayo1ActionRunner.h"
+#include "action/alpamayo2ActionRunner.h"
 #include "common/tensor.h"
 #include "multimodal/common/multimodalRunner.h"
 #include "profiling/metrics.h"
@@ -873,6 +874,8 @@ private:
     std::unique_ptr<MultimodalRunner> mVisionRunner{nullptr};      //!< Vision multimodal runner (optional)
     std::unique_ptr<MultimodalRunner> mAudioRunner{nullptr};       //!< Audio multimodal runner (optional)
     std::unique_ptr<Alpamayo1ActionRunner> mActionRunner{nullptr}; //!< Action/diffusion head runner (optional)
+    std::unique_ptr<Alpamayo2ActionRunner> mActionRunner2{nullptr};
+    int32_t mActionNoiseSeed{0};
     std::unique_ptr<ActionKvBatchCollector> mActionKvBatchCollector;
     tokenizer::Tokenizer* mTokenizer{nullptr};                 //!< Shared tokenizer owned by RuntimeCoordinator
     chat_template::ChatTemplate const* mChatTemplate{nullptr}; //!< Shared renderer owned by RuntimeCoordinator

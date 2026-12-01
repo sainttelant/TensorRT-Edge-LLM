@@ -145,6 +145,45 @@ TEST(CameraRigTest, PausesAndResumesOfflineVideo)
     EXPECT_TRUE(ended);
 }
 
+//! Six offline sources return the requested frame and source time without playback advancing.
+TEST(CameraRigTest, SamplesSixOfflineSourcesAtRequestedTimes)
+{
+    char directory[] = "/tmp/alpaway-camera-sample-XXXXXX";
+    ASSERT_NE(mkdtemp(directory), nullptr);
+    TemporaryCameraFiles files{
+        directory, std::string(directory) + "/video.avi", std::string(directory) + "/config.json"};
+    cv::VideoWriter writer(files.video, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'), 10.0, cv::Size(32, 32));
+    ASSERT_TRUE(writer.isOpened());
+    for (int i = 0; i < 20; ++i)
+    {
+        writer.write(cv::Mat(32, 32, CV_8UC3, cv::Scalar(i * 10, i * 10, i * 10)));
+    }
+    writer.release();
+    std::vector<std::string> const roles{
+        "cross_left", "front_wide", "cross_right", "rear_left", "rear_right", "front_tele"};
+    nlohmann::json config;
+    for (auto const& role : roles)
+    {
+        config["stream_cameras"].push_back({{"role", role}, {"type", "file"}, {"source", files.video}});
+    }
+    cameras::CameraRig rig(config, roles, false);
+    std::vector<std::vector<double>> const times(6, {0.2, 1.1});
+    auto const frames = rig.sampleAt(times);
+    ASSERT_EQ(frames.size(), roles.size());
+    for (auto const& camera : frames)
+    {
+        ASSERT_EQ(camera.size(), size_t{2});
+        EXPECT_EQ(camera[0].sequence, 3U);
+        EXPECT_EQ(camera[1].sequence, 12U);
+        ASSERT_TRUE(camera[1].sourceSeconds.has_value());
+        EXPECT_NEAR(*camera[1].sourceSeconds, 1.1, 1e-6);
+        EXPECT_NEAR(camera[0].image.at<cv::Vec3b>(0, 0)[0], 20, 3);
+        EXPECT_NEAR(camera[1].image.at<cv::Vec3b>(0, 0)[0], 110, 3);
+    }
+    EXPECT_NEAR(rig.lastTimestamp(), 1.9, 1e-6);
+    EXPECT_THROW(rig.sampleAt(std::vector<std::vector<double>>(6, {2.1})), std::runtime_error);
+}
+
 //! Pausing a mixed rig stops offline playback while the live source continues.
 TEST(CameraRigTest, PausesOnlyOfflineSources)
 {

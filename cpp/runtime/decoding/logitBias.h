@@ -40,6 +40,9 @@ struct LLMGenerationRequest;
  */
 struct LogitBias
 {
+    Tensor generationTokenMask;
+    Tensor generationMaskRows;
+    bool generationMaskActive{false};
     Tensor tokenIds;                            //!< Flattened biased token IDs on GPU
     Tensor values;                              //!< Flattened additive bias values on GPU
     Tensor offsets;                             //!< Per-slot CSR offsets on GPU
@@ -103,8 +106,7 @@ std::unordered_map<int32_t, float> normalizeLogitBias(
  * @param context Request-local inference context to populate
  * @throws std::runtime_error If a full token ID cannot be mapped safely
  */
-void prepareLogitBias(
-    LogitBias const& logitBias, LLMGenerationRequest const& request, DecodingInferenceContext& context);
+void prepareLogitBias(LogitBias& logitBias, LLMGenerationRequest const& request, DecodingInferenceContext& context);
 
 /*!
  * @brief Apply request logit biases to output logits before sampling.

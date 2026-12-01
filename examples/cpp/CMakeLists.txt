@@ -112,36 +112,57 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   option(BUILD_ALPAWAY_REAL "Build the OpenCV live-camera Alpamayo example" OFF)
   if(BUILD_ALPAWAY_REAL)
-    find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio highgui calib3d)
+    find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio highgui
+                                            calib3d)
     set(_alpaway_sensors "${CMAKE_CURRENT_SOURCE_DIR}/../Sensors")
     set(_alpaway_utils "${CMAKE_CURRENT_SOURCE_DIR}/../utils")
-    set(_alpaway_sensor_sources "${_alpaway_sensors}/srcs/Cameras_help.cpp"
-                                "${_alpaway_sensors}/srcs/camera.cpp"
-                                "${_alpaway_sensors}/srcs/cameraSources.cpp"
-                                "${_alpaway_sensors}/srcs/vehicle_control.cpp")
+    set(_alpaway_sensor_sources
+        "${_alpaway_sensors}/srcs/Cameras_help.cpp"
+        "${_alpaway_sensors}/srcs/camera.cpp"
+        "${_alpaway_sensors}/srcs/cameraSources.cpp"
+        "${_alpaway_sensors}/srcs/vehicle_control.cpp")
 
     add_library(alpawayRender STATIC "${_alpaway_utils}/renders/Render.cpp")
     target_include_directories(alpawayRender PUBLIC "${_alpaway_utils}"
                                                     ${OpenCV_INCLUDE_DIRS})
-    target_link_libraries(alpawayRender PUBLIC ${OpenCV_LIBS})
+    target_link_libraries(alpawayRender PUBLIC ${OpenCV_LIBS}
+                                        PRIVATE TensorRTEdgeLLM::Core)
 
-    edgellm_add_cpp_application(alpaway_real TensorRTEdgeLLM::Core alpawayRender)
+    edgellm_add_cpp_application(alpaway_real TensorRTEdgeLLM::Core
+                                alpawayRender)
     target_sources(alpaway_real PRIVATE ${_alpaway_sensor_sources})
-    target_include_directories(alpaway_real PRIVATE "${_alpaway_sensors}/includes")
-    set_target_properties(alpaway_real PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    target_include_directories(alpaway_real
+                               PRIVATE "${_alpaway_sensors}/includes")
+    set_target_properties(alpaway_real PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS
+                                                  ON)
     if(TARGET NvInfer_edgellm_plugin)
       add_dependencies(alpaway_real NvInfer_edgellm_plugin)
+    endif()
+
+    edgellm_add_cpp_application(alpaway_real_2b TensorRTEdgeLLM::Core
+                                alpawayRender)
+    target_sources(alpaway_real_2b PRIVATE
+                   "${_alpaway_sensors}/srcs/Cameras_help.cpp"
+                   "${_alpaway_sensors}/srcs/camera.cpp"
+                   "${_alpaway_sensors}/srcs/cameraSources.cpp")
+    target_include_directories(alpaway_real_2b PRIVATE ${OpenCV_INCLUDE_DIRS}
+                               "${_alpaway_sensors}/includes")
+    set_target_properties(alpaway_real_2b PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS
+                                                     ON)
+    if(TARGET NvInfer_edgellm_plugin)
+      add_dependencies(alpaway_real_2b NvInfer_edgellm_plugin)
     endif()
 
     if(BUILD_UNIT_TESTS AND TARGET commonLibraryExt)
       add_executable(
         alpaway_sensor_tests
         "${_alpaway_sensors}/tests/sensorTests.cpp"
-        "${_alpaway_utils}/renders/tests/renderTests.cpp" ${_alpaway_sensor_sources})
+        "${_alpaway_utils}/renders/tests/renderTests.cpp"
+        ${_alpaway_sensor_sources})
       target_include_directories(alpaway_sensor_tests
                                  PRIVATE "${_alpaway_sensors}/includes")
-      target_link_libraries(alpaway_sensor_tests PRIVATE gtest_main alpawayRender
-                                                        commonLibraryExt)
+      target_link_libraries(alpaway_sensor_tests
+                            PRIVATE gtest_main alpawayRender commonLibraryExt)
     endif()
   endif()
 endif()

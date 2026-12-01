@@ -58,6 +58,9 @@ struct CameraCalibration
     double groundZMeters;
 };
 
+//! Load the front camera calibration used for image projection.
+CameraCalibration loadCalibration(std::string const& path);
+
 //! Integrate (acceleration in m/s^2, curvature in 1/m) into ego-frame (forward, left) meters.
 //! Each action is held for one timestep. Speed is clamped at zero; reversing is not modeled.
 std::vector<cv::Point2d> integrateTrajectory(

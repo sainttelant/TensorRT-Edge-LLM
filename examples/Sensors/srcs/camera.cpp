@@ -16,10 +16,53 @@
  */
 #include "camera.hpp"
 
+#include <cmath>
 #include <stdexcept>
 
 namespace cameras
 {
+Frame Camera::readAt(double seconds)
+{
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (!mOffline || mWorker.joinable())
+    {
+        throw std::logic_error("File seeking requires an offline camera without a capture thread");
+    }
+    double const fps = mCapture.get(cv::CAP_PROP_FPS);
+    double const index = std::floor(seconds * fps + 1e-8);
+    double const count = mCapture.get(cv::CAP_PROP_FRAME_COUNT);
+    if (!std::isfinite(seconds) || seconds < 0 || !std::isfinite(count) || count < 1 || !std::isfinite(fps) || fps <= 0
+        || !std::isfinite(index) || index < 0 || index >= count || index > 9007199254740991.0
+        || !mCapture.set(cv::CAP_PROP_POS_FRAMES, index))
+    {
+        throw std::runtime_error("Requested video frame is unavailable");
+    }
+    Frame frame;
+    if (!mCapture.read(frame.image) || frame.image.empty() || frame.image.type() != CV_8UC3)
+    {
+        throw std::runtime_error("Cannot decode requested video frame");
+    }
+    frame.received = std::chrono::steady_clock::now();
+    frame.sequence = static_cast<uint64_t>(index) + 1;
+    frame.sourceSeconds = index / fps;
+    return frame;
+}
+
+double Camera::lastTimestamp() const
+{
+    if (!mOffline)
+    {
+        throw std::logic_error("Video duration requires an offline source");
+    }
+    double const count = mCapture.get(cv::CAP_PROP_FRAME_COUNT);
+    double const fps = mCapture.get(cv::CAP_PROP_FPS);
+    if (!std::isfinite(count) || count < 1 || !std::isfinite(fps) || fps <= 0)
+    {
+        throw std::runtime_error("Invalid video duration");
+    }
+    return (count - 1) / fps;
+}
+
 Camera::~Camera()
 {
     stop();

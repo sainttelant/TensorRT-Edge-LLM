@@ -16,6 +16,7 @@
  */
 
 #include "runtime/llmRankRuntime.h"
+#include "action/actionUtils.h"
 #include "chatTemplate/chatTemplate.h"
 #include "common/bindingNames.h"
 #include "common/checkMacros.h"
@@ -61,9 +62,11 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -616,10 +619,56 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, DeploymentOpti
                 "Alpamayo action multi-device inference currently supports tensor parallelism only");
             ELLM_CHECK(!mDeployment.base.ropeConfig.yarn.has_value(),
                 "Alpamayo action runner does not support YaRN RoPE scaling");
-            mActionRunner = std::make_unique<Alpamayo1ActionRunner>(actionDir, mCheckpointDir.string(), stream,
-                mSharedResources->cacheManagers[0]->getKVCacheManager().getConfig(), mapping.tensorParallelSize,
-                mapping.tensorParallelRank, mDeployment.base.kvCacheScales);
-            LOG_INFO("Alpamayo 1 action expert loaded.");
+            std::ifstream configFile(actionDir + "/config.json");
+            ELLM_CHECK(configFile.is_open(), "Cannot open action engine config");
+            auto const actionConfig = nlohmann::json::parse(configFile);
+            if (actionConfig.value("graph", std::string{}) == "host/action_graph.py")
+            {
+                ELLM_CHECK(mapping.worldSize == 1 && !mDeployment.specConfig.has_value() && !contextCacheConfig.enabled,
+                    "Alpamayo2 action supports only single-device vanilla inference without context reuse");
+                auto const& cache = mSharedResources->cacheManagers[0]->getKVCacheManager();
+                ELLM_CHECK(cache.getConfig().kvCacheType == trt_edgellm::DataType::kHALF && !cache.hasReducedKVCache(),
+                    "Alpamayo2 action requires a full FP16 LLM KV cache");
+                mActionRunner2 = std::make_unique<Alpamayo2ActionRunner>(actionDir, stream);
+                ELLM_CHECK(mDeployment.base.outputVocabSize == mDeployment.base.vocabSize
+                        && mDeployment.base.vocabSize > 135084,
+                    "Alpamayo2 CoC requires its full checkpoint vocabulary");
+                auto const& specialTokens = mTokenizer->getSpecialTokensEncoder();
+                auto const futureStart = specialTokens.find("<|traj_future_start|>");
+                auto const historyStart = specialTokens.find(kTrajHistoryStartStr);
+                ELLM_CHECK(futureStart != specialTokens.end() && futureStart->second == 135084
+                        && historyStart != specialTokens.end() && historyStart->second == 135077,
+                    "Alpamayo2 CoC requires the expected checkpoint trajectory vocabulary");
+                int32_t const words = (mDeployment.base.vocabSize + 31) / 32;
+                Tensor maskHost({1, words}, DeviceType::kCPU, trt_edgellm::DataType::kINT32);
+                std::fill_n(maskHost.dataPointer<int32_t>(), words, -1);
+                for (int32_t id = 0; id < mDeployment.base.vocabSize; ++id)
+                {
+                    // Provider CoC generation excludes discrete history/future codes and text EOS.
+                    if ((id >= 131072 && id < 135072) || (id != 135084 && mTokenizer->isEosToken(id)))
+                    {
+                        auto* bits = reinterpret_cast<uint32_t*>(maskHost.rawPointer());
+                        bits[id / 32] &= ~(uint32_t{1} << (id % 32));
+                    }
+                }
+                mLogitBias.generationTokenMask = Tensor({1, words}, DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+                mLogitBias.generationMaskRows = Tensor({1}, DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+                CUDA_CHECK(cudaMemcpyAsync(mLogitBias.generationTokenMask.rawPointer(), maskHost.rawPointer(),
+                    maskHost.getMemoryCapacity(), cudaMemcpyHostToDevice, stream));
+                Tensor rowHost({1}, DeviceType::kCPU, trt_edgellm::DataType::kINT32);
+                rowHost.dataPointer<int32_t>()[0] = 1;
+                CUDA_CHECK(cudaMemcpyAsync(mLogitBias.generationMaskRows.rawPointer(), rowHost.rawPointer(),
+                    sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                LOG_INFO("Alpamayo 2 action expert loaded.");
+            }
+            else
+            {
+                mActionRunner = std::make_unique<Alpamayo1ActionRunner>(actionDir, mCheckpointDir.string(), stream,
+                    mSharedResources->cacheManagers[0]->getKVCacheManager().getConfig(), mapping.tensorParallelSize,
+                    mapping.tensorParallelRank, mDeployment.base.kvCacheScales);
+                LOG_INFO("Alpamayo 1 action expert loaded.");
+            }
         }
 
         // Validate that the action engine's max KV cache capacity matches the LLM engine's.
@@ -683,7 +732,7 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, DeploymentOpti
             }
         }
     }
-    if (mActionRunner)
+    if (mActionRunner || mActionRunner2)
     {
         auto const& basePageTable = *mSharedResources->kvPageTables[0];
         mActionKvBatchCollector
@@ -913,6 +962,7 @@ void LLMRankRuntime::prepareJumpForwardExecution(DecodingStrategy const& strateg
 
 void LLMRankRuntime::setActionNoiseSeed(int32_t seed) noexcept
 {
+    mActionNoiseSeed = seed;
     if (mActionRunner)
     {
         mActionRunner->setNoiseSeed(seed);
@@ -945,7 +995,7 @@ void LLMRankRuntime::setVisualPrunerConfig(VisualPrunerConfig const& config)
         LOG_WARNING("Visual-token pruning requires an mRoPE VLM engine (image token id present); leaving it disabled.");
         return;
     }
-    if (mActionRunner)
+    if (mActionRunner || mActionRunner2)
     {
         LOG_WARNING("Visual-token pruning is not supported together with an action runner; leaving it disabled.");
         return;
@@ -1036,11 +1086,12 @@ LLMRankRuntime::GenerationSession::GenerationSession(LLMRankRuntime& runtime, De
     , mEndOfThinkId(reasoningEndMarkers(*runtime.mTokenizer)[1])
     , mStartOfChannelId(reasoningStartMarkers(*runtime.mTokenizer)[0])
     , mStartOfThinkId(reasoningStartMarkers(*runtime.mTokenizer)[1])
-    , mHasActionRequest(runtime.mActionRunner != nullptr
+    , mHasActionRequest((runtime.mActionRunner != nullptr || runtime.mActionRunner2 != nullptr)
           && std::any_of(mActionSlots.begin(), mActionSlots.end(), [](bool action) { return action; }))
 {
     // Alpamayo 1 marks the start of the trajectory block with a dedicated token.
-    if (mRuntime.mActionRunner && mRuntime.mActionRunner->getModelType() == action::ActionModelType::ALPAMAYO1)
+    if (mRuntime.mActionRunner2
+        || (mRuntime.mActionRunner && mRuntime.mActionRunner->getModelType() == action::ActionModelType::ALPAMAYO1))
     {
         mTrajFutureStartId = static_cast<int32_t>(mRuntime.mTokenizer->getTokenId("<|traj_future_start|>"));
     }
@@ -2944,7 +2995,7 @@ bool LLMRankRuntime::runGenerationLoop(DecodingInferenceContext& context, Decodi
     // The consensus must run whenever a channel can be cancelled: the request streams.
     bool const synchronizeCancellation = !request.streamChannels.empty();
     std::vector<bool> actionSlots;
-    if (mActionRunner != nullptr)
+    if (mActionRunner != nullptr || mActionRunner2 != nullptr)
     {
         actionSlots.reserve(request.requests.size());
         for (auto const& item : request.requests)
@@ -3033,6 +3084,7 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
     response.outputTexts.clear();
     response.logprobs.clear();
     response.outputTrajectories.clear();
+    response.outputActionCandidates.clear();
     response.finishReasons.clear();
     response.inputTokenCounts.clear();
     response.reusedInputTokenCounts.clear();
@@ -3110,8 +3162,8 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
     {
         context.layerDebugger->setNgramPreprocessor(mQwen4ExpNgram.get());
     }
-    bool const supportsMultimodalInput
-        = (mAudioRunner != nullptr) || (mVisionRunner != nullptr) || (mActionRunner != nullptr);
+    bool const supportsMultimodalInput = (mAudioRunner != nullptr) || (mVisionRunner != nullptr)
+        || (mActionRunner != nullptr) || (mActionRunner2 != nullptr);
 
     if (supportsMultimodalInput)
     {
@@ -3143,14 +3195,16 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
         }
     }
 
-    bool const hasActionRequest = mActionRunner != nullptr
+    bool const hasActionRequest = (mActionRunner != nullptr || mActionRunner2 != nullptr)
         && std::any_of(request.requests.begin(), request.requests.end(),
             [](auto const& req) { return req.pastTrajectory.has_value(); });
     generation->hasActionRequest = hasActionRequest;
     if (hasActionRequest)
     {
         ELLM_CHECK(mActionKvBatchCollector != nullptr, "Action KV batch collector was not initialized");
-        if (mVisionRunner == nullptr || mVisionRunner->getModelType() != multimodal::ModelType::QWEN3_VL)
+        if (mVisionRunner == nullptr
+            || (mVisionRunner->getModelType() != multimodal::ModelType::QWEN3_VL
+                && !(mActionRunner2 && mVisionRunner->getModelType() == multimodal::ModelType::COSMOS3_EDGE)))
         {
             LOG_ERROR("Alpamayo1ActionRunner requires a Qwen3-VL vision runner for MRoPE deltas.");
             return nullptr;
@@ -3638,6 +3692,7 @@ bool LLMRankRuntime::finishGeneration(SteppedGeneration& generation, LLMGenerati
     response.outputTexts.resize(context.completedBatches.size());
     response.logprobs.resize(context.completedBatches.size());
     response.outputTrajectories.resize(context.completedBatches.size());
+    response.outputActionCandidates.resize(context.completedBatches.size());
     response.finishReasons.resize(context.completedBatches.size(), FinishReason::kNotFinished);
     response.inputTokenCounts.assign(context.completedBatches.size(), 0);
     response.reusedInputTokenCounts.assign(context.completedBatches.size(), 0);
@@ -3718,6 +3773,35 @@ bool LLMRankRuntime::finishGeneration(SteppedGeneration& generation, LLMGenerati
 
     if (hasActionRequest)
     {
+        if (mActionRunner2)
+        {
+            ELLM_CHECK(request.requests.size() == 1 && response.outputIds.size() == 1,
+                "Alpamayo2 supports exactly one action request");
+            auto const futureId = static_cast<int32_t>(mTokenizer->getTokenId("<|traj_future_start|>"));
+            auto const& ids = response.outputIds[0];
+            if (ids.size() < 2 || ids[ids.size() - 2] != futureId)
+            {
+                LOG_ERROR("Alpamayo2 did not decode the trajectory-start token into the KV cache");
+                return false;
+            }
+            auto const prefix = mActionKvBatchCollector->materialize(stream);
+            std::mt19937 generator(static_cast<std::mt19937::result_type>(mActionNoiseSeed));
+            std::normal_distribution<float> normal(0.0F, 1.0F);
+            std::vector<float> noise(mActionRunner2->getNoiseSize());
+            std::generate(noise.begin(), noise.end(), [&] { return normal(generator); });
+            try
+            {
+                response.outputActionCandidates[0] = mActionRunner2->sampleTrajectory(
+                    stream, mSharedResources->cacheManagers[0]->getKVCacheManager(), prefix, noise);
+            }
+            catch (...)
+            {
+                mActionKvBatchCollector->releaseMaterialized(stream);
+                throw;
+            }
+            mActionKvBatchCollector->releaseMaterialized(stream);
+            return true;
+        }
         rt::HybridCacheManager const& kvcache = *mSharedResources->cacheManagers[0];
         rt::ActionKvBatchView const actionKvBatch = mActionKvBatchCollector->materialize(stream);
         std::vector<std::vector<rt::FutureTrajectoryPoint>> trajectories;
@@ -3914,7 +3998,7 @@ bool LLMRankRuntime::validateRequestConfig(LLMGenerationRequest const& request)
         LOG_ERROR("Request contains vision input, but this runtime does not have a vision runner.");
         return false;
     }
-    if (hasTrajectoryHistory && !mActionRunner)
+    if (hasTrajectoryHistory && !mActionRunner && !mActionRunner2)
     {
         LOG_ERROR("Request contains trajectory history input, but this runtime does not have an action runner.");
         return false;
@@ -4306,14 +4390,52 @@ bool LLMRankRuntime::multiModalRuntimePreprocess(LLMGenerationRequest const& req
     }
 
     // Process action inputs (if present)
-    if (hasTrajectoryHistory && mActionRunner)
+    if (hasTrajectoryHistory && (mActionRunner || mActionRunner2))
     {
         LOG_INFO("Processing trajectory history inputs");
         if (!hasAudio && !hasVision && batchedInputIds.empty() && !appendPreparedTextInputIds())
         {
             return false;
         }
-        if (!mActionRunner->preprocess(request, batchedInputIds, mTokenizer))
+        if (mActionRunner2)
+        {
+            if (request.requests.size() != 1 || !request.requests[0].pastTrajectory
+                || request.requests[0].pastTrajectory->size() != 19 || batchedInputIds.size() != 1)
+            {
+                LOG_ERROR("Alpamayo2 requires one request with 19 origin-relative history points");
+                return false;
+            }
+            if (!std::all_of(request.requests[0].pastTrajectory->begin(), request.requests[0].pastTrajectory->end(),
+                    [](auto const& point) {
+                        return std::isfinite(std::get<0>(point)) && std::isfinite(std::get<1>(point))
+                            && std::isfinite(std::get<2>(point));
+                    }))
+            {
+                LOG_ERROR("Alpamayo2 history coordinates must be finite");
+                return false;
+            }
+            auto const& special = mTokenizer->getSpecialTokensEncoder();
+            auto const start = special.find(kTrajHistoryStartStr);
+            auto const pad = special.find(kTrajHistoryPadStr);
+            auto const end = special.find(kTrajHistoryEndStr);
+            if (start == special.end() || pad == special.end() || end == special.end())
+            {
+                LOG_ERROR("Alpamayo2 trajectory history markers are missing from the tokenizer");
+                return false;
+            }
+            auto const encoded = action_utils::trajectoryToTokenIds(*request.requests[0].pastTrajectory, 1000, 131072);
+            auto& ids = batchedInputIds[0];
+            auto begin = std::find(ids.begin(), ids.end(), start->second);
+            if (begin == ids.end() || std::distance(begin, ids.end()) < static_cast<ptrdiff_t>(encoded.size() + 2)
+                || !std::all_of(begin + 1, begin + 1 + encoded.size(), [&](auto id) { return id == pad->second; })
+                || *(begin + 1 + encoded.size()) != end->second)
+            {
+                LOG_ERROR("Alpamayo2 requires exactly 57 trajectory history placeholders");
+                return false;
+            }
+            std::copy(encoded.begin(), encoded.end(), begin + 1);
+        }
+        else if (!mActionRunner->preprocess(request, batchedInputIds, mTokenizer))
         {
             LOG_ERROR("LLMRankRuntime(): Trajectory history preprocessing failed. This request cannot be handled.");
             return false;
@@ -5168,7 +5290,7 @@ bool LLMRankRuntime::runBaseModelPrefill(DecodingInferenceContext& context,
     }
 
     // GCOVR_EXCL_START
-    if (context.hasLogitBias)
+    if (context.hasLogitBias || mLogitBias.generationMaskActive)
     {
         applyLogitBias(mLogitBias, mPipelineIO->outputLogits, context, context.stream);
     }
